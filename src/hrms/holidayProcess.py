@@ -3,16 +3,21 @@ Holiday Process / Entry (hrms_holiday_transactions) — legacy Smart Eye
 FrmHolidayProcess + SP_HolidayProcessing.
 
 As in legacy, a wages (P) period is picked and its holidays listed; Process
-makes the holiday's eligible employees. An employee is eligible when their
-duty hours (working + night, pay_attendance att_type R) on the attendance
-date reach MIN_DUTY_HOURS; outsiders / contractors / staff are excluded
-(legacy Grade = MILL-WORKMEN). Each gets HOLIDAY_HOURS.
+makes the holiday's eligible employees. Attendance is read straight from the
+approved daily_attendance (legacy AttendanceReport) — not pay_attendance, which
+only the Wages Process fills. An employee is eligible (SP_HolidayProcessing) when:
+  * they have approved duty (attendance_type R) inside the wages period,
+  * their duty hours (net working + night allowance, legacy Work_HR + Night_HR)
+    reach MIN_DUTY_HOURS on the previous date (PDate) AND on the next date (NDate),
+  * they are not outsider / contractor / staff (legacy Grade = MILL-WORKMEN).
+Each gets HOLIDAY_HOURS.
 
-The attendance date (legacy PDate/NDate) defaults to the last day before the
-holiday with a real turnout (>= half the busiest day's heads) — skeleton-crew
-days such as 14/08/2026 (13 heads) are skipped, as legacy operators did. It can
-be overridden. Verified against legacy PayWHoliday for 15/08/2026 branch 87:
-453 = 453, same employees.
+PDate defaults to the last day before the holiday with a real turnout (>= half
+the busiest day's heads) — skeleton-crew days such as 14/08/2026 (13 heads) are
+skipped, as legacy operators did. NDate defaults to PDate (legacy operators pass
+the same date for both). Both can be overridden. Verified against legacy
+PayWHoliday branch 87: 15/08/2026 453 = 453 and 02/10/2026 1050 = 1050, same
+employees.
 
 Processed rows are manual = 0 and are replaced on every run; rows keyed by hand
 (manual = 1) are kept and those employees skipped.
@@ -39,6 +44,14 @@ HOLIDAY_HOURS = 8
 MAX_HOLIDAY_HOURS = 24
 MIN_DUTY_HOURS = 8
 LOOKBACK_DAYS = 10
+
+# Approved duty rows of the branch (legacy AttendanceReport Work_Type = 'DUTY').
+DUTY_WHERE = """d.branch_id = :branch_id AND d.is_active = 1 AND d.attendance_type = 'R'
+    AND CAST(d.status_id AS UNSIGNED) = 3"""
+# Legacy Work_HR + Night_HR: net hours, plus half an hour per 7.5 night-shift hours (as the Wages Process).
+DUTY_HOURS = """SUM(GREATEST(IFNULL(d.working_hours, 0) - IFNULL(d.idle_hours, 0), 0)
+    + IF(sp.spell_code IN ('C', 'C2', 'G3'),
+         0.5 * GREATEST(IFNULL(d.working_hours, 0) - IFNULL(d.idle_hours, 0), 0) / 7.5, 0))"""
 
 HOLIDAY_SQL = text("""
     SELECT holiday_id, holiday_date, holiday FROM holiday_master
@@ -72,14 +85,41 @@ def pick_attendance_date(duty_heads: dict) -> date | None:
     return max(d for d, heads in duty_heads.items() if heads * 2 >= busiest)
 
 
+def _date(body: dict, name: str) -> date | None:
+    if not body.get(name):
+        return None
+    try:
+        return date.fromisoformat(str(body[name]))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} must be YYYY-MM-DD")
+
+
+def _wages_period(db: Session, body: dict, branch_id: int, holiday_date: date):
+    """The wages (P) period of the process: body period_id, else the one holding the holiday."""
+    if body.get("period_id") not in (None, ""):
+        p = db.execute(text("SELECT FROM_DATE from_date, TO_DATE to_date FROM pay_period WHERE ID = :id"),
+                       {"id": _int(body, "period_id")}).fetchone()
+    else:
+        p = db.execute(text("""
+            SELECT FROM_DATE from_date, TO_DATE to_date FROM pay_period
+            WHERE (branch_id IS NULL OR branch_id = :b) AND code LIKE 'P%' AND :d BETWEEN FROM_DATE AND TO_DATE
+            ORDER BY branch_id IS NULL, ID DESC LIMIT 1
+        """), {"b": branch_id, "d": holiday_date}).fetchone()
+    if not p or not p.from_date or not p.to_date:
+        raise HTTPException(status_code=404, detail="Wages period not found")
+    if not p.from_date <= holiday_date <= p.to_date:
+        raise HTTPException(status_code=400, detail="The holiday is not inside the wages period")
+    return p
+
+
 def _duty_heads(db: Session, branch_id: int, holiday_date: date) -> dict:
     rows = db.execute(text("""
-        SELECT attendance_date, COUNT(DISTINCT eb_id) AS heads
-        FROM pay_attendance
-        WHERE branch_id = :branch_id AND att_type = 'R'
-          AND attendance_date BETWEEN DATE_SUB(:holiday_date, INTERVAL :lookback DAY)
-                                  AND DATE_SUB(:holiday_date, INTERVAL 1 DAY)
-        GROUP BY attendance_date
+        SELECT d.attendance_date, COUNT(DISTINCT d.eb_id) AS heads
+        FROM daily_attendance d
+        WHERE """ + DUTY_WHERE + """
+          AND d.attendance_date BETWEEN DATE_SUB(:holiday_date, INTERVAL :lookback DAY)
+                                    AND DATE_SUB(:holiday_date, INTERVAL 1 DAY)
+        GROUP BY d.attendance_date
     """), {"branch_id": branch_id, "holiday_date": holiday_date, "lookback": LOOKBACK_DAYS}).fetchall()
     return {r.attendance_date: r.heads for r in rows}
 
@@ -164,53 +204,105 @@ def holiday_process(
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Process one holiday: body {branch_id, holiday_id, attendance_date?}."""
+    """Process one holiday (SP_HolidayProcessing):
+    body {branch_id, holiday_id, period_id?, attendance_date? (PDate), next_date? (NDate)}.
+
+    HOLIDAY ELIGIBILITY LOGIC (as SP_HolidayProcessing)
+    ---------------------------------------------------
+    Employee gets HOLIDAY_HOURS (8) for the holiday when ALL of these are true:
+
+      1. Worked in the wages period
+         Has at least one approved duty day (daily_attendance, type R, status 3)
+         between the period FROM_DATE and TO_DATE.
+         SP: #ATT <- AttendanceReport WHERE Work_Type = 'DUTY'
+             AND WDate BETWEEN @SP_SDate AND @SP_EDate
+
+      2. Is a mill workman
+         Category is not OUTSIDER / CONTRACTOR / STAFF.
+         SP: Grade = 'MILL-WORKMEN'
+
+      3. Worked >= 8 duty hours on the PREVIOUS date (PDate = attendance_date)
+         Duty hours = net working hours (working_hours - idle_hours)
+                    + night allowance (0.5 hr per 7.5 hrs on C / C2 / G3 spell).
+         SP: UPDATE PayWHoliday SET PrevDate, PrevHR ... WDate = @SP_PDate
+             HAVING SUM(Work_HR + Night_HR) >= 8
+
+      4. Worked >= 8 duty hours on the NEXT date (NDate = next_date)
+         Same hours rule as 3. NDate defaults to PDate.
+         SP: UPDATE PayWHoliday SET NextDate, NextHR ... WDate = @SP_NDate
+             HAVING SUM(Work_HR + Night_HR) >= 8
+
+      5. Has no manual entry for this holiday
+         Hand-keyed rows (manual = 1) are kept as they are; that employee is skipped.
+         SP: only IsManual = 'A' rows are deleted / re-made
+
+      => Eligible = (3) AND (4).     SP: Eligible = 'Y' WHERE PrevHR >= 8 AND NextHR >= 8
+         Not eligible -> no row.     SP: DELETE ... IsManual = 'A' AND Eligible = 'N'
+
+    Not ported from the SP:
+      * Rest-day fallback (use PDate-1 / NDate+1 when PDate / NDate is the worker's
+        rest day): legacy RestDay is blank for all workers, so it never applies.
+      * PayWHolidayEligShift shift-hours rule: table not in this DB (no rows after 05/2026).
+    """
     try:
         body = parse_json_body(request)
         branch_id, holiday_id = _int(body, "branch_id"), _int(body, "holiday_id")
         h = _holiday(db, branch_id, holiday_id)
-        if body.get("attendance_date"):
-            try:
-                attendance_date = date.fromisoformat(str(body["attendance_date"]))
-            except ValueError:
-                raise HTTPException(status_code=400, detail="attendance_date must be YYYY-MM-DD")
-            if attendance_date == h.holiday_date:
-                raise HTTPException(status_code=400, detail="Attendance date can't be the holiday itself")
-        else:
+        period = _wages_period(db, body, branch_id, h.holiday_date)
+        attendance_date = _date(body, "attendance_date")
+        if attendance_date is None:
             attendance_date = pick_attendance_date(_duty_heads(db, branch_id, h.holiday_date))
             if attendance_date is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"No processed attendance in the {LOOKBACK_DAYS} days before the holiday "
-                           "— run Daily Wages Process first",
+                           "— approve the daily attendance first",
                 )
+        next_date = _date(body, "next_date") or attendance_date
+        if h.holiday_date in (attendance_date, next_date):
+            raise HTTPException(status_code=400, detail="Attendance date can't be the holiday itself")
 
         params = {
             "branch_id": branch_id, "holiday_id": holiday_id, "holiday_date": h.holiday_date,
-            "attendance_date": attendance_date, "min_hours": MIN_DUTY_HOURS, "holiday_hours": HOLIDAY_HOURS,
+            "attendance_date": attendance_date, "next_date": next_date, "from_date": period.from_date,
+            "to_date": period.to_date, "min_hours": MIN_DUTY_HOURS, "holiday_hours": HOLIDAY_HOURS,
             "updated_by": token_data.get("user_id") if token_data else None,
         }
+        # Step 0 — re-run safe: remove the rows of the previous process run (manual = 0) only.
+        # SP: DELETE FROM PayWHoliday WHERE ... IsManual = 'A'
         db.execute(text("""
             DELETE FROM hrms_holiday_transactions
             WHERE branch_id = :branch_id AND holiday_id = :holiday_id AND manual = 0
         """), params)
-        result = db.execute(text("""
+        # Employees with >= 8 duty hours (net + night allowance) on one date — rules 3 and 4.
+        day_hours = lambda day: f"""
+            SELECT d.eb_id FROM daily_attendance d LEFT JOIN spell_mst sp ON sp.spell_id = d.spell_id
+            WHERE {DUTY_WHERE} AND d.attendance_date = :{day}
+            GROUP BY d.eb_id HAVING {DUTY_HOURS} >= :min_hours"""
+        # Rest-day fallback of the SP is not ported: legacy RestDay is blank for all workers.
+        result = db.execute(text(f"""
             INSERT INTO hrms_holiday_transactions
                 (holiday_id, eb_id, holiday_hours, eligibility_date, branch_id, updated_by, manual)
-            SELECT :holiday_id, pa.eb_id, :holiday_hours, :holiday_date, :branch_id, :updated_by, 0
-            FROM pay_attendance pa
-            LEFT JOIN hrms_ed_official_details o ON o.eb_id = pa.eb_id AND o.active = 1
+            SELECT :holiday_id, c.eb_id, :holiday_hours, :holiday_date, :branch_id, :updated_by, 0
+            -- rule 1: approved duty inside the wages period
+            FROM (SELECT DISTINCT d.eb_id FROM daily_attendance d
+                  WHERE {DUTY_WHERE} AND d.attendance_date BETWEEN :from_date AND :to_date) c
+            -- rule 3: >= 8 duty hours on the previous date (PDate)
+            JOIN ({day_hours("attendance_date")}) prev ON prev.eb_id = c.eb_id
+            -- rule 4: >= 8 duty hours on the next date (NDate)
+            JOIN ({day_hours("next_date")}) nxt ON nxt.eb_id = c.eb_id
+            LEFT JOIN hrms_ed_official_details o ON o.eb_id = c.eb_id AND o.active = 1
             LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
-            WHERE pa.branch_id = :branch_id AND pa.att_type = 'R' AND pa.attendance_date = :attendance_date
-              AND COALESCE(cm.cata_desc, '') NOT IN ('OUTSIDER', 'CONTRACTOR', 'STAFF')
-              AND pa.eb_id NOT IN (
+            -- rule 2: mill workmen only (legacy Grade = MILL-WORKMEN)
+            WHERE COALESCE(cm.cata_desc, '') NOT IN ('OUTSIDER', 'CONTRACTOR', 'STAFF')
+              -- rule 5: skip employees already keyed by hand for this holiday
+              AND c.eb_id NOT IN (
                   SELECT eb_id FROM hrms_holiday_transactions
                   WHERE branch_id = :branch_id AND holiday_id = :holiday_id AND COALESCE(manual, 1) = 1)
-            GROUP BY pa.eb_id
-            HAVING SUM(COALESCE(pa.working_hrs, 0) + COALESCE(pa.ns_hrs, 0)) >= :min_hours
         """), params)
         db.commit()
-        return {"data": {"attendance_date": attendance_date.isoformat(), "eligible": result.rowcount}}
+        return {"data": {"attendance_date": attendance_date.isoformat(), "next_date": next_date.isoformat(),
+                         "eligible": result.rowcount}}
     except HTTPException:
         db.rollback()
         raise

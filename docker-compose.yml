@@ -1,47 +1,37 @@
 services:
-  nbclerp-backend:
-    # No build: stanza on purpose. Only docker-compose.yml is scp'd to the VPS,
-    # so a build fallback there can only fail with a confusing "no such file:
-    # Dockerfile". CI builds and pushes; the VPS pulls.
-    image: ghcr.io/tarunsadhukhan/nbclerp3be:latest
-    container_name: nbclerp-backend
+  winsome-backend:
+    # No build: stanza on purpose. Only docker-compose.yml is scp'd to the VPS;
+    # CI builds and pushes, the VPS pulls.
+    image: ghcr.io/sadhukhantks/winsome3be:latest
+    container_name: winsome-backend
     restart: unless-stopped
-    # Host 8001 -> container 8000, for the mobile app. The Next.js server-side
-    # proxy shares this VPS and reaches us at http://nbclerp-backend:8000 over
-    # the nbclerp network instead.
-    # nginx also fronts :8001 on port 80 for nbjclapi.punrasargroup.com; vhost
-    # is version-controlled at deploy/nginx/nbjclapi.punrasargroup.com.conf.
+    # Host 8012 -> container 8000 (8011 is the local `uvicorn --reload` dev port).
+    # The Next.js proxy reaches us at http://winsome-backend:8000 over the
+    # `winsome` docker network instead.
     ports:
-      - "8001:8000"
-    # .env lives on the VPS at /opt/nbjcl/nbclerp3be/.env and is NOT in git.
-    # The app calls load_dotenv("env/database.env"), but those vars are already
-    # in the container environment from here, so os.getenv() finds them anyway.
+      - "8012:8000"
+    # .env lives on the VPS at /opt/winsome/winsome3be/.env and is NOT in git.
     env_file: .env
     environment:
       - TZ=Asia/Kolkata
     networks:
-      - nbclerp
+      - winsome
 
   # Same image, different command. The bio-attendance pipeline must run in its
   # own process (see src/scheduler_main.py) or it never fires.
-  nbclerp-scheduler:
-    image: ghcr.io/tarunsadhukhan/nbclerp3be:latest
-    container_name: nbclerp-scheduler
+  winsome-scheduler:
+    image: ghcr.io/sadhukhantks/winsome3be:latest
+    container_name: winsome-scheduler
     restart: unless-stopped
     command: uvicorn src.scheduler_main:app --host 0.0.0.0 --port 48480
-    # No `ports:` on purpose. Nothing outside the compose network calls this
-    # service, and publishing 48480 on the host made every deploy die with
-    # "Bind for 0.0.0.0:48480 failed: port is already allocated" once a stray
-    # container held it. It still listens on 48480 inside the nbclerp network.
-    # Health check from the VPS (python:3.12-slim has no curl):
-    #   docker exec nbclerp-scheduler python -c \
-    #     "import urllib.request;print(urllib.request.urlopen('http://localhost:48480/health').read().decode())"
+    # No `ports:` on purpose: host 48480 is already taken by vowerp-scheduler.
+    # It still listens on 48480 inside the winsome network.
     env_file: .env
     environment:
       - TZ=Asia/Kolkata
     networks:
-      - nbclerp
+      - winsome
 
 networks:
-  nbclerp:
+  winsome:
     external: true

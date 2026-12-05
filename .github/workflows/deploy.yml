@@ -10,7 +10,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: deploy
+  group: winsome-deploy
   cancel-in-progress: true
 
 jobs:
@@ -36,10 +36,10 @@ jobs:
           # GITHUB_TOKEN can push but NOT pull it — the VPS then gets
           # "error from registry: denied" on docker compose pull.
           labels: |
-            org.opencontainers.image.source=https://github.com/tarunsadhukhan/nbclpyhback
+            org.opencontainers.image.source=https://github.com/sadhukhantks/winsomepyhback
           tags: |
-            ghcr.io/tarunsadhukhan/nbclerp3be:latest
-            ghcr.io/tarunsadhukhan/nbclerp3be:${{ github.sha }}
+            ghcr.io/sadhukhantks/winsome3be:latest
+            ghcr.io/sadhukhantks/winsome3be:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -56,7 +56,7 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           source: docker-compose.yml
-          target: /opt/nbjcl/nbclerp3be
+          target: /opt/winsome/winsome3be
 
       - name: Pull image and restart container
         uses: appleboy/ssh-action@v1.0.3
@@ -74,10 +74,10 @@ jobs:
             # per-repo, so the other repo's prune can delete layers while THIS
             # job extracts them ("link <a> <b>: no such file or directory").
             # One lock file shared by both repos serialises them on the host.
-            exec 9>/tmp/nbclerp-deploy.lock
+            exec 9>/tmp/winsome-deploy.lock
             flock -w 900 9
-            cd /opt/nbjcl/nbclerp3be
-            docker network inspect nbclerp >/dev/null 2>&1 || docker network create nbclerp
+            cd /opt/winsome/winsome3be
+            docker network inspect winsome >/dev/null 2>&1 || docker network create winsome
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
             docker compose pull
             # --remove-orphans: containers left behind by an older version of
